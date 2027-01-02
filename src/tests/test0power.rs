@@ -17,7 +17,11 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinHandle,
+    time::timeout,
+};
 
 use crate::{
     api::{CfgValue, DbErr, Engine, ShutdownMode, TblFmt},
@@ -37,7 +41,7 @@ use crate::{
         test0sim::{Disk, Files, Rng, name_is},
         test0sim_engine::{
             Found, LOG_FILE_SIZE, Machine, Op, SHARED, Special, Tables, apply,
-            as_found, begin, create_table, difference, dml, scan,
+            as_found, begin, create_table, difference, dml, dml_by, scan,
         },
         test0steps::{
             check, checkpoint, create_new, del, finds, is_ibd, large, no_rows,
@@ -1086,9 +1090,8 @@ fn tasks_without_a_free_frame(m: Machine, free: u32) -> (u64, usize) {
 /// of frames.
 #[test]
 fn several_tasks_without_a_free_frame() {
-    let frames = 7..=10;
     let (mut n_failed, mut n_commits) = (0, 0);
-    for free in frames.clone() {
+    for free in 7..=10 {
         Machine::run(|m| {
             let (failed, commits) = tasks_without_a_free_frame(m, free);
             n_failed += failed;
@@ -1096,11 +1099,106 @@ fn several_tasks_without_a_free_frame() {
         });
     }
     assert!(n_failed > 20 && n_commits > 40, "{n_failed}, {n_commits}");
-    let found = frames.into_iter().any(|free| {
+}
+
+/// How the statement of [`no_free_frame_after`] has ended.
+#[derive(Debug, PartialEq)]
+enum End {
+    /// Without that many steps.
+    Before,
+    Done,
+    NoFrame,
+}
+
+/// An update does `n` steps, and for the others there is no free frame. If it
+/// fails, what it has done is undone, or its transaction can't be committed.
+fn no_free_frame_after(m: Machine, n: usize) -> End {
+    let mut end = End::Before;
+    let events = m.events.clone();
+    m.live(async |e| {
+        let commits = Commits::default();
+        run(&e, &commits, put(0..400, 1000), false).await;
+        let srv = e.srv().unwrap().clone();
+        let trx = begin(&e).await;
+        let op = put(100..101, 5000).remove(0);
+        let (reached, is_reached) = oneshot::channel();
+        let (go, may_go) = oneshot::channel::<()>();
+        let task = tokio::spawn({
+            let (e, op, events) = (e.clone(), op.clone(), events.clone());
+            async move {
+                let me = tokio::task::id();
+                let (mut stop, mut n_steps) = (Some((reached, may_go)), 0);
+                events.between_steps(move || {
+                    // The engine has tasks of its own.
+                    if tokio::task::try_id() != Some(me) {
+                        return None;
+                    }
+                    n_steps += 1;
+                    if n_steps < n {
+                        return None;
+                    }
+                    let (reached, may_go) = stop.take()?;
+                    Some(Box::pin(async move {
+                        let _ = reached.send(());
+                        let _ = may_go.await;
+                    }))
+                });
+                let r = dml_by(&e, &trx, &op, true, true).await;
+                events.between_steps(|| None);
+                (trx, r)
+            }
+        });
+        let was_stopped = is_reached.await.is_ok();
+        let held = match was_stopped {
+            true => Some(occupy(&srv, 0).await),
+            false => None,
+        };
+        drop(go);
+        let (trx, r) = task.await.unwrap();
+        drop(held);
+        end = match &r {
+            _ if !was_stopped => End::Before,
+            Ok(()) => End::Done,
+            Err(e) => {
+                assert_eq!(*e, DbErr::OutOfMemory);
+                End::NoFrame
+            }
+        };
+        if let Ok(Some(lsn)) = trx.commit_with_lsn().await {
+            let done = Vec::from_iter(r.is_ok().then_some(op));
+            commits.lock().unwrap().push((lsn, done));
+        }
+        // For a rollback.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let commits = commits.lock().unwrap().clone();
+        let want = as_found(&tables_at(&commits, Lsn::MAX));
+        let found = recovered(e).await.unwrap();
+        assert!(found == want, "{}", difference(&want, &found));
+    });
+    end
+}
+
+/// The update is stopped after each of its steps. So it is also stopped when one
+/// index has the change and the other one doesn't.
+#[test]
+fn a_statement_without_a_free_frame_is_undone() {
+    let mut n_failed = 0;
+    let mut n_steps = 0;
+    loop {
+        let mut end = End::Before;
+        Machine::run(|m| end = no_free_frame_after(m, n_steps + 1));
+        if end == End::Before {
+            break;
+        }
+        n_steps += 1;
+        n_failed += usize::from(end == End::NoFrame);
+    }
+    assert!(n_failed > 1, "{n_failed} of {n_steps}");
+    let found = (1..=n_steps).any(|n| {
         let run = || {
             Machine::run(|m| {
                 test0rules::plant(Some(Plant::NoFrameNotUndone));
-                tasks_without_a_free_frame(m, free);
+                no_free_frame_after(m, n);
             });
         };
         let Err(e) = catch_unwind(run) else { return false };
