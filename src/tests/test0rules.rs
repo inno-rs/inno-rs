@@ -370,6 +370,8 @@ pub enum Plant {
     NeighbourStoredAgain,
     /// A scan doesn't let the task run that it has started for its read-ahead.
     ScanGoesOnAtOnce,
+    /// A read-ahead leaves out every second page, and doesn't say so.
+    PagesNotReadAhead,
     /// Purge removes a row by its key, though it was inserted again.
     PurgeTakesNewRow,
     /// Purge removes an index entry that a later version of the row has
