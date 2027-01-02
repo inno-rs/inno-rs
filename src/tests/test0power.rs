@@ -767,6 +767,9 @@ fn the_log_wraps_during_a_checkpoint() {
                         drop(wrapped);
                         let slot = slot.reached().await;
                         c.cut("then a checkpoint is, too");
+                        // The log in the same file must be synced by now. In
+                        // the cut above it can survive by chance.
+                        c.cut_all_unsynced("only what is synced is there");
                         drop(slot);
                         checkpoint.await.unwrap().unwrap();
                         c.cut("the checkpoint is synced");
