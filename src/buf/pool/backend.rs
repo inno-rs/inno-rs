@@ -1429,6 +1429,10 @@ async fn start_reads<B: PoolBackend>(
     let mut started = 0;
     let mut until = ids.len();
     for (i, &id) in ids.iter().enumerate() {
+        #[cfg(test)]
+        if counts && i % 2 == 1 && is_planted(Plant::PagesNotReadAhead) {
+            continue;
+        }
         if inner.peek(id) || base.flush.fil.loaded(id.space_id).is_none() {
             continue;
         }

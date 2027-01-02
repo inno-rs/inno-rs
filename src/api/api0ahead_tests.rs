@@ -338,8 +338,51 @@ fn requests(events: &Recorder) -> Vec<ScanReadsAhead> {
     events.trace().all().cloned().collect()
 }
 
-/// Each way gives the same rows, in both directions. With `tree`, almost all
-/// leaves are read ahead, hardly any twice or for nothing.
+/// What a [`slow_scan`] has read of the leaves of the table.
+struct LeavesRead {
+    ahead: usize,
+    twice: usize,
+    /// Read ahead, but evicted before the scan has used them.
+    for_nothing: usize,
+}
+
+/// Lets a [`slow_scan`] read the table from the disk. At full speed a scan can
+/// overtake its read-ahead on a busy machine. Then it reads the leaves itself,
+/// and those that come too late are for nothing.
+async fn slow_scan_from_disk(
+    e: &Engine,
+    io: &FsyncCounter,
+    of_table: &[PageNo],
+    up: bool,
+) -> LeavesRead {
+    evict(e, of_table).await;
+    io.page_reads();
+    let stats = || e.srv().unwrap().stack.pool.stats();
+    let before = stats();
+    assert_eq!(slow_scan(e, up).await, all(up));
+    let mut reads = HashMap::new();
+    for p in io.page_reads() {
+        *reads.entry(p).or_insert(0) += 1;
+    }
+    let twice =
+        of_table.iter().filter(|p| reads.get(p).is_some_and(|&n| n > 1));
+    let twice = twice.count();
+    // Also those that are left.
+    evict(e, of_table).await;
+    let after = stats();
+    let ahead = after.read_ahead_pages - before.read_ahead_pages;
+    let lost = after.read_ahead_evicted - before.read_ahead_evicted;
+    LeavesRead { ahead: ahead as usize, twice, for_nothing: lost as usize }
+}
+
+/// Whether almost all of `n` leaves were read ahead.
+fn almost_all(ahead: usize, n: usize) -> bool {
+    ahead > n * 9 / 10
+}
+
+/// Each way gives the same rows, in both directions, at full speed and slowly.
+/// With `tree`, almost all leaves are read ahead in a slow scan, hardly any
+/// twice or for nothing.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_way_gives_the_same_rows(
@@ -360,29 +403,23 @@ async fn every_way_gives_the_same_rows(
         assert!(n > 320, "{n} leaves fit into the pool");
         for up in [true, false] {
             evict(&e, &of_table).await;
-            io.page_reads();
-            let before = e.srv().unwrap().stack.pool.stats();
             assert_eq!(scan_all(&e, up).await, all(up), "{way:?}");
-            idle(&e).await;
-            let after = e.srv().unwrap().stack.pool.stats();
-            let ahead = after.read_ahead_pages - before.read_ahead_pages;
-            let mut reads = HashMap::new();
-            for p in io.page_reads() {
-                *reads.entry(p).or_insert(0) += 1;
-            }
+            let LeavesRead { ahead, twice, for_nothing } =
+                slow_scan_from_disk(&e, &io, &of_table, up).await;
             // A leaf can be evicted between two steps of the scan, but that
             // is rare. The clock looks at a fifth of this pool at once, and can
             // meet a page that was read ahead before the scan does.
-            let twice = of_table.iter().filter(|p| reads[p] > 1).count();
             let is_clock = pool == PoolImpl::VmCache;
             let few = if is_clock && way == ReadAhead::Tree { 8 } else { 20 };
             assert!(twice < n / few, "{way:?}: {twice} of {n} read twice");
             match way {
                 ReadAhead::Tree => {
-                    assert!(ahead as usize > n * 9 / 10, "{ahead} of {n}");
-                    let lost = after.read_ahead_evicted as usize;
+                    assert!(almost_all(ahead, n), "{ahead} of {n}");
                     let few = if is_clock { n / 8 } else { 0 };
-                    assert!(lost <= few, "{lost} of {n} for nothing");
+                    assert!(
+                        for_nothing <= few,
+                        "{for_nothing} of {n} for nothing"
+                    );
                 }
                 ReadAhead::Off => assert_eq!(ahead, 0),
                 ReadAhead::Linear => {}
@@ -390,6 +427,33 @@ async fn every_way_gives_the_same_rows(
         }
         e.shutdown(ShutdownMode::Normal).await.unwrap();
     }
+}
+
+/// The number of leaves that are read ahead in a slow scan shows it when the
+/// read-ahead does too little.
+#[rstest]
+#[tokio::test]
+async fn a_read_ahead_that_leaves_out_pages_is_found(
+    #[values(PoolImpl::Hash, PoolImpl::VmCache, PoolImpl::Array)]
+    pool: PoolImpl,
+    #[values(PageFormat::Plain, PageFormat::Prefix)] format: PageFormat,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Setup { pool, format, ..Setup::new(ReadAhead::Tree) };
+    let (e, io) = with_table(&s, dir.path()).await;
+    let of_table = leaves(&e).await;
+    for up in [true, false] {
+        for bug in [None, Some(Plant::PagesNotReadAhead)] {
+            // The tasks run on this thread, too.
+            plant(bug);
+            let read = slow_scan_from_disk(&e, &io, &of_table, up).await;
+            plant(None);
+            let (ahead, n) = (read.ahead, of_table.len());
+            let is_right = almost_all(ahead, n) == bug.is_none();
+            assert!(is_right, "{bug:?}: {ahead} of {n}");
+        }
+    }
+    e.shutdown(ShutdownMode::Normal).await.unwrap();
 }
 
 /// [`leaves`], once the table is open.
