@@ -2916,7 +2916,12 @@ pub(super) async fn occupy(srv: &Srv, free: u32) -> impl Sized + use<'_> {
     let mut io = mtr_on(&srv.stack);
     for page_no in pages {
         let page = PageId { space_id, page_no };
-        io.latch_page(page, PageLatch::S).await.unwrap();
+        let r = io.latch_page(page, PageLatch::S).await;
+        if free == 0 && r == Err(innodb0types::DbErr::OutOfMemory) {
+            // The others are in use.
+            break;
+        }
+        r.unwrap();
     }
     io
 }
